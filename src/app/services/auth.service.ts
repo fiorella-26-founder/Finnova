@@ -92,15 +92,17 @@ export class AuthService {
     this.currentUserSubject.next(user);
   }
 
-  // Limpiar completamente cualquier sesión y token previo
+  // Limpiar únicamente credenciales de sesión (preservando eventos NOC, incidentes offline y DRP)
   clearSession(): void {
-    localStorage.clear();
+    localStorage.removeItem(this.tokenKey);
+    localStorage.removeItem(this.userKey);
+    localStorage.removeItem('finnova_active_role');
     sessionStorage.clear();
     this.tokenSubject.next(null);
     this.currentUserSubject.next(null);
   }
 
-  // Cerrar sesión y limpiar credenciales y parámetros de ruta
+  // Cerrar sesión y limpiar credenciales sin borrar telemetría ni incidentes locales
   logout(): void {
     try {
       this.http.post(`${this.baseUrl}/auth/logout`, {}).subscribe({
@@ -113,7 +115,7 @@ export class AuthService {
 
     localStorage.removeItem(this.tokenKey);
     localStorage.removeItem(this.userKey);
-    localStorage.clear();
+    localStorage.removeItem('finnova_active_role');
     sessionStorage.clear();
     this.tokenSubject.next(null);
     this.currentUserSubject.next(null);

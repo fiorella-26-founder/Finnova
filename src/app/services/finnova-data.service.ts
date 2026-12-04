@@ -2145,28 +2145,59 @@ export class FinnovaDataService {
     }
   }
 
-  private supportTicketsSubject = new BehaviorSubject<SupportChangeTicket[]>(this.getInitialSupportTickets());
+  private supportTicketsSubject = new BehaviorSubject<SupportChangeTicket[]>(
+    this.orderTicketsCustomFirst(this.getInitialSupportTickets())
+  );
   public supportTickets$: Observable<SupportChangeTicket[]> = this.supportTicketsSubject.asObservable();
+  private syncedOfflineTickets = new Set<string>();
+
+  private orderTicketsCustomFirst(tickets: SupportChangeTicket[]): SupportChangeTicket[] {
+    const defaultIds = new Set(this.DEFAULT_SUPPORT_TICKETS.map(d => d.id_ticket));
+    const custom: SupportChangeTicket[] = [];
+    const seeded: SupportChangeTicket[] = [];
+    for (const t of tickets) {
+      if (t.id_ticket && !defaultIds.has(t.id_ticket)) {
+        custom.push(t);
+      } else {
+        seeded.push(t);
+      }
+    }
+    return [...custom, ...seeded];
+  }
 
   loadSupportTickets(callback?: (err?: any) => void) {
     this.apiService.getSupportChangeTickets().subscribe({
       next: (rows) => {
         if (Array.isArray(rows) && rows.length > 0) {
+          const defaultIds = new Set(this.DEFAULT_SUPPORT_TICKETS.map(d => d.id_ticket));
+          const remoteIds = new Set(rows.map(r => r.id_ticket).filter(Boolean));
+          const storedLocal = this.getInitialSupportTickets();
           const currentLocal = this.supportTicketsSubject.value;
           const byId = new Map<string, SupportChangeTicket>();
 
-          // 1. Semilla enriquecida (garantiza que los metadatos de severidad y KEDB nunca se pierdan)
+          // 1. Preservar primero los tickets nuevos/offline (ej. [AUTO-NOC] creados con Render suspendido)
+          for (const loc of [...currentLocal, ...storedLocal]) {
+            if (loc.id_ticket && !defaultIds.has(loc.id_ticket) && !byId.has(loc.id_ticket)) {
+              byId.set(loc.id_ticket, this.enrichTicketRecord(loc));
+            }
+          }
+
+          // 2. Semilla enriquecida
           for (const def of this.DEFAULT_SUPPORT_TICKETS) {
-            byId.set(def.id_ticket, { ...def });
+            if (!byId.has(def.id_ticket)) {
+              byId.set(def.id_ticket, { ...def });
+            }
           }
 
-          // 2. Preservar cambios/tickets locales enriquecidos (KEDB, incidentes generados por monitoreo)
-          for (const loc of currentLocal) {
-            const existing = byId.get(loc.id_ticket);
-            byId.set(loc.id_ticket, this.enrichTicketRecord(loc, existing));
+          // 3. Preservar ediciones locales sobre tickets semilla (KEDB / cierres)
+          for (const loc of [...storedLocal, ...currentLocal]) {
+            if (loc.id_ticket && defaultIds.has(loc.id_ticket)) {
+              const existing = byId.get(loc.id_ticket);
+              byId.set(loc.id_ticket, this.enrichTicketRecord(loc, existing));
+            }
           }
 
-          // 3. Fusionar filas del backend SIN destruir campos de Semana 14/KEDB que el API aún no devuelve
+          // 4. Fusionar filas del backend SIN destruir tickets offline ni metadatos KEDB
           for (const r of rows) {
             const id = r.id_ticket;
             if (!id) continue;
@@ -2174,7 +2205,6 @@ export class FinnovaDataService {
               byId.get(id) ||
               this.DEFAULT_SUPPORT_TICKETS.find(d => d.id_ticket === id || (r.codigo_jira && d.codigo_jira === r.codigo_jira));
 
-            // Quitar claves undefined/null del backend para no sobrescribir metadatos KEDB/SLA existentes
             const cleanRemote: Partial<SupportChangeTicket> = {};
             for (const [k, v] of Object.entries(r)) {
               if (v !== undefined && v !== null && v !== '') {
@@ -2184,15 +2214,38 @@ export class FinnovaDataService {
             byId.set(id, this.enrichTicketRecord(cleanRemote, existing));
           }
 
-          const merged = Array.from(byId.values());
+          const merged = this.orderTicketsCustomFirst(Array.from(byId.values()));
           this.supportTicketsSubject.next(merged);
           this.saveSupportTicketsToStorage(merged);
+
+          // 5. Sincronizar en segundo plano hacia TiDB Cloud los incidentes creados mientras Render estuvo apagado
+          for (const t of merged) {
+            if (!defaultIds.has(t.id_ticket) && !remoteIds.has(t.id_ticket) && !this.syncedOfflineTickets.has(t.id_ticket)) {
+              this.syncedOfflineTickets.add(t.id_ticket);
+              this.apiService.createSupportChangeTicket(t).subscribe({
+                error: () => {
+                  this.syncedOfflineTickets.delete(t.id_ticket);
+                }
+              });
+            }
+          }
         }
         if (callback) callback();
       },
       error: () => {
-        const local = this.getInitialSupportTickets();
-        this.supportTicketsSubject.next(local);
+        const defaultIds = new Set(this.DEFAULT_SUPPORT_TICKETS.map(d => d.id_ticket));
+        const byId = new Map<string, SupportChangeTicket>();
+        for (const t of [...this.supportTicketsSubject.value, ...this.getInitialSupportTickets()]) {
+          if (t.id_ticket && !byId.has(t.id_ticket)) {
+            const def = defaultIds.has(t.id_ticket)
+              ? this.DEFAULT_SUPPORT_TICKETS.find(d => d.id_ticket === t.id_ticket)
+              : undefined;
+            byId.set(t.id_ticket, this.enrichTicketRecord(t, def));
+          }
+        }
+        const ordered = this.orderTicketsCustomFirst(Array.from(byId.values()));
+        this.supportTicketsSubject.next(ordered);
+        this.saveSupportTicketsToStorage(ordered);
         if (callback) callback();
       }
     });
